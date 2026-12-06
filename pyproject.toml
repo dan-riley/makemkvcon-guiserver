@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "makemkvcon-guiserver"
+version = "0.3.0"
+description = "MakeMKV guiserver client and makemkvcon-compatible wrapper"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.8"
+
+[project.scripts]
+makemkvcon-guiserver = "makemkvcon_guiserver.cli:main"
+
+[tool.setuptools]
+packages = ["makemkvcon_guiserver"]

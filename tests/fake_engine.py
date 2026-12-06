@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+import os,sys,struct,time
+if sys.argv[1]!="guiserver": print("passthrough",sys.argv[1:]); sys.exit(7)
+i,o=sys.stdin.buffer,sys.stdout.buffer
+def w(b): o.write(b); o.flush()
+def send(c,a=(),d=b""):
+    if not a and not d and c<16: w(bytes([0xf0|c])); return
+    w(struct.pack("<%dI"%(1+len(a)),(c<<24)|(len(a)<<16)|len(d),*a)+d)
+def recv():
+    f=i.read(1)
+    if not f: sys.exit()
+    if f[0]>=0xf0: return f[0]-0xf0,[],b""
+    h=struct.unpack("<I",f+i.read(3))[0];n=(h>>16)&255
+    return h>>24,list(struct.unpack("<%dI"%n,i.read(4*n))),i.read(h&0xffff)
+def cb(*a): send(*a); assert recv()[0]==2
+w(b"A0001:std$\xaa"); assert i.read(1)==b"\xbb"
+out=""
+sel: dict[int, int] = {}
+nm: dict[int, str] = {}
+ti: dict[int, str] = {}
+while True:
+    c,a,d=recv(); r=([1],b"")
+    if c==32: r=([1],b"fake\0")
+    elif c==16: out=d[:-1].decode()
+    elif c==17: cb(194,[0,7,2,0],b"D\0X\0E\0")
+    elif c==19:
+        cb(192);cb(202,[1,0,3])
+        for t in range(3): cb(203,[t,10+t,0,1,0,0,0]); cb(204,[t,0,20+t,0]); cb(204,[t,1,30+t,0])
+        cb(193)
+    elif c==26:
+        h,k=a[0],a[2]
+        if k==1 and h>=30: r=([6214,0],b"")
+        else: r=([0,1],(ti.get(h,"orig")+"\0").encode()) if k==2 else ([0,1],(nm.get(h,"t%d.mkv"%h)+"\0").encode() if k==27 else b"v\0")
+    elif c==35:
+        assert a[3]==1 and a[2] in (2,27); v=d[:-1].decode()
+        if a[2]==27: nm[a[0]]=v
+        else: ti[a[0]]=v; nm[a[0]]=v.replace(":","-")+".mkv"
+    elif c==24: r=([sel.get(a[0],1)],b"")
+    elif c==25: sel[a[0]]=a[2]
+    elif c==23:
+        cb(192);cb(198,[5000]);cb(197,[5001,0,0,0]);cb(200,[3000,0],b'say "hi"\0');cb(196,[65536])
+        for t in range(3):
+            if sel.get(10+t,1): open(os.path.join(out,nm.get(10+t,"t%d.mkv"%(10+t))),"w").write("x")
+        assert all(sel[30+t]==0 for t in range(3))
+        cb(193)
+    send(1,*r)
+    if c==3: break
