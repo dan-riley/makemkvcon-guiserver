@@ -50,7 +50,16 @@ see [TECHNICAL.md](TECHNICAL.md).
         titles = mkv.open("disc:0")
         for title in titles.values():
             print(title.number, title.duration, title.source_file, title.output_name)
-        mkv.rip([2, 5, 7], "out", names={2: "Deleted Scenes"})
+            for number, track in title.tracks.items():
+                print(number, track.info(1), track.name, track.selected)
+        mkv.rip([2, 5, 7], "out", titles={2: "Alien: Origins"},
+                track_selections={(2, 0): True},
+                track_names={(2, 0): "English audio"})
+
+Track `selected` values returned by `open()` reflect MakeMKV's current
+selection, including its configured defaults. Rip-time track overrides use
+`(title_number, track_number)` keys; unspecified tracks retain their current
+selection.
 
 ## Credits and license
 

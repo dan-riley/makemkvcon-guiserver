@@ -70,7 +70,19 @@ class _Item:
 
 
 class Track(_Item):
-    pass
+    @property
+    def name(self):
+        return self.info(ATTR_NAME)
+
+    @name.setter
+    def name(self, value):
+        if not value.strip() or any(ord(c) < 32 for c in value):
+            raise MakeMKVError("bad track name %r" % value)
+        self._session._set_info(self._handle, ATTR_NAME, value)
+        self._cache.pop(ATTR_NAME, None)
+        if self.name != value:
+            raise MakeMKVError("the engine did not accept track name %r (it reports %r)"
+                               % (value, self.name))
 
 
 class Title(_Item):
@@ -187,25 +199,38 @@ class Session:
                     del title.tracks[number]
         return self.titles
 
-    def rip(self, numbers, folder, names=None, titles=None):
+    def rip(self, numbers, folder, names=None, titles=None, track_selections=None,
+            track_names=None):
         """Save the given titles in one job. Returns the paths of the files written.
 
         titles optionally maps title numbers to Name fields, from which MakeMKV
         also derives the filename. names maps title numbers to filenames and
-        takes priority, e.g. titles={2: "Alien: Origins"}.
+        takes priority, e.g. titles={2: "Alien: Origins"}. track_selections and
+        track_names map (title number, track number) pairs to their reviewed
+        values; tracks not specified retain the engine's current state.
         """
         numbers = sorted(set(numbers))
         missing = [n for n in numbers if n not in self.titles]
         if missing or not numbers:
             raise MakeMKVError("no such title(s): %s (disc has %s)" % (missing, sorted(self.titles)))
         names, titles = names or {}, titles or {}
+        track_selections, track_names = track_selections or {}, track_names or {}
         unused = sorted((set(names) | set(titles)) - set(numbers))
         if unused:
             raise MakeMKVError("names given for titles that are not being saved: %s" % unused)
+        for title_number, track_number in set(track_selections) | set(track_names):
+            if title_number not in numbers or track_number not in self.titles[title_number].tracks:
+                raise MakeMKVError("no such selected track: %s:%s" % (title_number, track_number))
+        for number, title in self.titles.items():
+            title.selected = number in numbers
         for number, name in titles.items():
             self.titles[number].name = name
         for number, name in names.items():
             self.titles[number].output_name = name
+        for (title_number, track_number), name in track_names.items():
+            self.titles[title_number].tracks[track_number].name = name
+        for (title_number, track_number), selected in track_selections.items():
+            self.titles[title_number].tracks[track_number].selected = selected
         lowered = [self.titles[n].output_name.lower() for n in numbers]
         if len(set(lowered)) != len(lowered):
             raise MakeMKVError("two titles would be saved with the same filename")
@@ -214,8 +239,6 @@ class Session:
         existing = [p for p in paths if os.path.exists(p)]
         if existing:
             raise MakeMKVError("output already exists: %s" % ", ".join(existing))
-        for number, title in self.titles.items():
-            title.selected = number in numbers
         os.makedirs(folder, exist_ok=True)
         self._call(SET_OUTPUT_FOLDER, text=folder)
         self._cancel = False

@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 transport = import_module("makemkvcon_guiserver.transport")
+Session = import_module("makemkvcon_guiserver.session").Session
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
@@ -40,6 +41,30 @@ class CommandLine(unittest.TestCase):
     def test_rejected_input(self):
         for options in (["--name=0:A", "--name=2:a"], ["--name=0:What?"], ["--name=1:X"], ["--cache=1"]):
             self.assertEqual(self.run_tool("0,2", *options), (1, []), options)
+
+    def test_title_and_track_edits_are_applied_before_saving(self):
+        folder = tempfile.mkdtemp()
+        fake = os.path.join(HERE, "fake_engine.py")
+        os.chmod(fake, 0o755)
+        env = dict(os.environ, MAKEMKVCON=fake, PYTHONPATH=ROOT, CHECK_TRACK_EDITS="1")
+        with mock.patch.dict(os.environ, env):
+            with Session() as session:
+                session.open("disc:0")
+                paths = session.rip(
+                    [0],
+                    folder,
+                    titles={0: "Renamed title"},
+                    names={0: "Renamed title.mkv"},
+                    track_selections={(0, 2): False},
+                    track_names={(0, 2): "Main audio"},
+                )
+                self.assertEqual(session.titles[0].name, "Renamed title")
+                self.assertEqual(session.titles[0].output_name, "Renamed title.mkv")
+                self.assertEqual(session.titles[0].tracks[2].name, "Main audio")
+                self.assertFalse(session.titles[0].tracks[2].selected)
+                self.assertTrue(session.titles[0].tracks[0].selected)
+        self.assertEqual(paths, [os.path.join(folder, "Renamed title.mkv")])
+        self.assertEqual(sorted(os.listdir(folder)), ["Renamed title.mkv"])
 
 
 class SharedMemory(unittest.TestCase):

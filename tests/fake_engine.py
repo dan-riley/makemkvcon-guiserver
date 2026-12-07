@@ -25,23 +25,29 @@ while True:
     elif c==17: cb(194,[0,7,2,0],b"D\0X\0E\0")
     elif c==19:
         cb(192);cb(202,[1,0,3])
-        for t in range(3): cb(203,[t,10+t,0,1,0,0,0]); cb(204,[t,0,20+t,0]); cb(204,[t,1,30+t,0])
+        for t in range(3): cb(203,[t,10+t,0,1,0,0,0]); cb(204,[t,0,20+t,0]); cb(204,[t,1,30+t,0]); cb(204,[t,2,40+t,0])
         cb(193)
     elif c==26:
         h,k=a[0],a[2]
-        if k==1 and h>=30: r=([6214,0],b"")
+        if k==1 and 30<=h<40: r=([6214,0],b"")
         else: r=([0,1],(ti.get(h,"orig")+"\0").encode()) if k==2 else ([0,1],(nm.get(h,"t%d.mkv"%h)+"\0").encode() if k==27 else b"v\0")
     elif c==35:
         assert a[3]==1 and a[2] in (2,27); v=d[:-1].decode()
         if a[2]==27: nm[a[0]]=v
         else: ti[a[0]]=v; nm[a[0]]=v.replace(":","-")+".mkv"
-    elif c==24: r=([sel.get(a[0],1)],b"")
-    elif c==25: sel[a[0]]=a[2]
+    elif c==24: r=([sel.get(a[0],0 if 10<=a[0]<13 else 1)],b"")
+    elif c==25:
+        sel[a[0]]=a[2]
+        if 10<=a[0]<13:
+            t=a[0]-10
+            sel[20+t],sel[30+t],sel[40+t]=1,0,1
     elif c==23:
         cb(192);cb(198,[5000]);cb(197,[5001,0,0,0]);cb(200,[3000,0],b'say "hi"\0');cb(196,[65536])
         for t in range(3):
-            if sel.get(10+t,1): open(os.path.join(out,nm.get(10+t,"t%d.mkv"%(10+t))),"w").write("x")
+            if sel.get(10+t,0): open(os.path.join(out,nm.get(10+t,"t%d.mkv"%(10+t))),"w").write("x")
         assert all(sel[30+t]==0 for t in range(3))
+        if os.environ.get("CHECK_TRACK_EDITS"):
+            assert sel[40]==0 and ti[40]=="Main audio"
         cb(193)
     send(1,*r)
     if c==3: break
