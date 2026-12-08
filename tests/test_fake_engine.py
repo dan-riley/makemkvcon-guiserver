@@ -3,8 +3,10 @@ transport against simulated Windows calls. Neither proves real MakeMKV behavior.
 
     python -m unittest discover tests
 """
+import contextlib
 import ctypes
 from importlib import import_module
+import io
 import os
 import struct
 import subprocess
@@ -20,13 +22,19 @@ transport = import_module("makemkvcon_guiserver.transport")
 Session = import_module("makemkvcon_guiserver.session").Session
 
 
+def fake_engine_env(extra=None, engine=None):
+    engine = engine or os.path.join(HERE, "fake_engine.py")
+    os.chmod(engine, 0o755)
+    env = dict(os.environ, MAKEMKVCON=engine, PYTHONPATH=ROOT)
+    env.update(extra or {})
+    return env
+
+
 @unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
 class CommandLine(unittest.TestCase):
     def run_tool(self, titles, *options):
         folder = tempfile.mkdtemp()
-        fake = os.path.join(HERE, "fake_engine.py")
-        os.chmod(fake, 0o755)
-        env = dict(os.environ, MAKEMKVCON=fake, PYTHONPATH=ROOT)
+        env = fake_engine_env()
         result = subprocess.run(
             [sys.executable, "-m", "makemkvcon_guiserver", "mkv", "disc:0", titles, folder] + list(options),
             env=env, capture_output=True, text=True, timeout=60)
@@ -44,9 +52,7 @@ class CommandLine(unittest.TestCase):
 
     def test_title_and_track_edits_are_applied_before_saving(self):
         folder = tempfile.mkdtemp()
-        fake = os.path.join(HERE, "fake_engine.py")
-        os.chmod(fake, 0o755)
-        env = dict(os.environ, MAKEMKVCON=fake, PYTHONPATH=ROOT, CHECK_TRACK_EDITS="1")
+        env = fake_engine_env({"CHECK_TRACK_EDITS": "1"})
         with mock.patch.dict(os.environ, env):
             with Session() as session:
                 session.open("disc:0")
@@ -65,6 +71,160 @@ class CommandLine(unittest.TestCase):
                 self.assertTrue(session.titles[0].tracks[0].selected)
         self.assertEqual(paths, [os.path.join(folder, "Renamed title.mkv")])
         self.assertEqual(sorted(os.listdir(folder)), ["Renamed title.mkv"])
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
+class SourceKinds(unittest.TestCase):
+    """What each source kind actually sends to the engine, and what a failure says."""
+
+    def open_flags(self, source):
+        flags = tempfile.mktemp()
+        with mock.patch.dict(os.environ, fake_engine_env({"OPEN_FLAGS": flags})):
+            with Session() as session:
+                self.assertEqual(len(session.open(source)), 3)
+        with open(flags) as handle:
+            # Split on the tab, not whitespace: a path with a space in it must
+            # arrive intact, and splitting would hide that.
+            return handle.read().rstrip("\n").split("\t")
+
+    def open_calls(self, source, extra=None):
+        """The source-related commands the engine was sent, in order. Polling,
+        attribute reads and selection writes are left out: what matters is which
+        open command was used, and what the engine was told first."""
+        sequence = tempfile.mktemp()
+        env = fake_engine_env(dict({"SEQUENCE": sequence}, **(extra or {})))
+        with mock.patch.dict(os.environ, env):
+            with Session() as session:
+                session.open(source)
+        with open(sequence) as handle:
+            return [int(line.split("\t")[0]) for line in handle
+                    if int(line.split("\t")[0]) in (17, 18, 19, 20, 37, 38)]
+
+    def test_iso_source_uses_the_dvd_image_open_flag(self):
+        iso = tempfile.mktemp(suffix=".iso")
+        open(iso, "wb").close()
+        self.assertEqual(self.open_flags("iso:" + iso), ["1", iso])
+
+    def test_file_sources_refresh_drives_before_opening(self):
+        """The engine needs a completed drive scan before any file open, even one
+        with nothing to do with a drive; without it the open races the scan."""
+        iso = tempfile.mktemp(suffix=".iso")
+        open(iso, "wb").close()
+        self.assertEqual(self.open_calls("iso:" + iso), [17, 18])
+        movie = tempfile.mktemp(suffix=".mkv")
+        open(movie, "wb").close()
+        self.assertEqual(self.open_calls("file:" + movie), [17, 18])
+
+    def test_log_records_the_exact_path_the_engine_is_given(self):
+        """MAKEMKVCON_LOG shows what the GUI actually handed the engine, so a
+        path that survives the text box but not the library is visible."""
+        iso = tempfile.mktemp(suffix=".iso")
+        open(iso, "wb").close()
+        log = tempfile.mktemp()
+        env = fake_engine_env({"MAKEMKVCON_LOG": log})
+        with mock.patch.dict(os.environ, env):
+            with Session() as session:
+                session.open("iso:" + iso)
+        with open(log) as handle:
+            written = handle.read()
+        self.assertIn("call OpenFile args=[1] text=%r" % os.path.abspath(iso), written)
+
+    def test_file_source_may_be_a_folder_of_disc_files(self):
+        """file: means a folder on a hard drive, not a single file; a directory
+        must not be turned away by the existence check."""
+        folder = os.path.join(tempfile.mkdtemp(), "EX MACHINA")
+        os.mkdir(folder)
+        self.assertEqual(self.open_flags("file:" + folder), ["0", folder])
+
+    def test_missing_file_source_is_reported_as_file_or_folder(self):
+        with mock.patch.dict(os.environ, fake_engine_env()):
+            with Session() as session:
+                with self.assertRaisesRegex(Exception, "no such file or folder"):
+                    session.open("file:/nope/not/here")
+
+    def test_missing_iso_is_rejected_before_the_engine_is_asked(self):
+        flags = tempfile.mktemp()
+        with mock.patch.dict(os.environ, fake_engine_env({"OPEN_FLAGS": flags})):
+            with Session() as session:
+                with self.assertRaisesRegex(Exception, "no such file"):
+                    session.open("iso:/nope/missing.iso")
+        self.assertFalse(os.path.exists(flags), "the engine was asked to open a missing file")
+
+    def test_engine_stderr_and_last_command_reach_the_error(self):
+        engine = os.path.join(HERE, "engine_that_dies.py")
+        with mock.patch.dict(os.environ, fake_engine_env(engine=engine)):
+            with self.assertRaises(Exception) as caught:
+                Session().open("disc:0")
+        message = str(caught.exception)
+        self.assertIn("OpenCdDisk", message)
+        self.assertIn("engine stderr", message)
+        self.assertIn("cannot open the ISO", message)
+        self.assertIn("engine said: disc open failed", message)
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
+class DriveScanRace(unittest.TestCase):
+    """A drive scan that outlives the call that started it: the engine reports
+    "no usable optical drives" while still scanning, which is what a machine
+    with no optical drive does."""
+
+    def setUp(self):
+        self.iso = tempfile.mktemp(suffix=".iso")
+        open(self.iso, "wb").close()
+
+    def test_image_is_not_opened_while_the_drive_scan_is_running(self):
+        """If the wait around the drive scan is ever removed, the engine records
+        that the scan was still in flight when the open arrived and this fails."""
+        engine = os.path.join(HERE, "engine_slow_drive_scan.py")
+        order = tempfile.mktemp()
+        env = fake_engine_env({"ORDER_LOG": order, "SCAN_SECONDS": "0.4"}, engine=engine)
+        with mock.patch.dict(os.environ, env):
+            with Session() as session:
+                titles = session.open("iso:" + self.iso)
+        with open(order) as handle:
+            recorded = [line.strip() for line in handle]
+        self.assertEqual(recorded, ["scan_still_running=False"],
+                         "the open raced the drive scan")
+        self.assertEqual(len(titles), 3)
+
+
+class PrinterOutput(unittest.TestCase):
+    """The engine sends empty messages and nameless progress updates, which
+    showed up in the log as long runs of blank lines."""
+
+    def out(self, calls):
+        cli = import_module("makemkvcon_guiserver.cli")
+        printer = cli.Printer(False)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            for call in calls:
+                call(printer)
+        return buffer.getvalue()
+
+    def test_blank_engine_messages_are_not_printed(self):
+        message = type("M", (), {"code": 1, "flags": 0, "text": "  "})
+        real = type("M", (), {"code": 1, "flags": 0, "text": "Opening disc"})
+        out = self.out([lambda p: p.message(message()), lambda p: p.message(real())])
+        self.assertEqual(out, "Opening disc\n")
+
+    def test_progress_with_no_names_is_not_printed(self):
+        blank = type("P", (), {"current_code": 0, "total_code": 1, "current": 0,
+                               "total": 0, "maximum": 65536, "current_name": "",
+                               "total_name": ""})()
+        self.assertNotIn(" / ", self.out([lambda p: p.progress(blank)]))
+
+
+class CrashReporting(unittest.TestCase):
+    def test_windows_crash_codes_are_named(self):
+        # The exit code reported from the real failure: 0xC0000005.
+        self.assertEqual(
+            transport.describe_exit(0xC0000005),
+            " (exit code 3221225477: access violation - the engine crashed)",
+        )
+
+    def test_unknown_exit_code_is_reported_bare(self):
+        self.assertEqual(transport.describe_exit(42), " (exit code 42)")
+        self.assertEqual(transport.describe_exit(None), "")
 
 
 class SharedMemory(unittest.TestCase):

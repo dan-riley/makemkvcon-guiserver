@@ -10,9 +10,11 @@
 
 Uses an unpublished MakeMKV interface; an update to MakeMKV can break it.
 """
+
+__version__ = "0.3.0"
+
 from .errors import MakeMKVError
 from .session import Message, Progress, Session, Title, Track
 from .transport import find_makemkvcon
 
 __all__ = ["Session", "Title", "Track", "Message", "Progress", "MakeMKVError", "find_makemkvcon"]
-__version__ = "0.3.0"

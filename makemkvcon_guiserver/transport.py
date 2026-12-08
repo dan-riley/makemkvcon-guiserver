@@ -10,13 +10,32 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 from .errors import MakeMKVError
 
+from . import __version__
+
 ABI = "A0001"
 READ_TIMEOUT = 600
+
+# Windows aborts are far more informative than the raw number.
+EXIT_NAMES = {
+    0xC0000005: "access violation - the engine crashed",
+    0xC0000374: "heap corruption - the engine crashed",
+    0xC0000409: "stack buffer overrun - the engine crashed",
+    0x80000003: "breakpoint / debugger present",
+}
+
+
+def describe_exit(code):
+    """An engine exit code, named when it is a known Windows abort."""
+    if code is None:
+        return ""
+    name = EXIT_NAMES.get(code & 0xFFFFFFFF, "")
+    return " (exit code %s%s)" % (code, ": " + name if name else "")
 
 
 def find_makemkvcon():
@@ -55,12 +74,32 @@ class _Transport:
     suffix: str | None = None
 
     def __init__(self, executable):
+        # Keep whatever the engine writes to stderr: when it dies mid-command its
+        # own words are usually the only clue, and discarding them makes every
+        # failure look like "the engine exited". MAKEMKVCON_LOG keeps the file.
+        keep = os.environ.get("MAKEMKVCON_LOG")
+        if keep:
+            try:
+                # Unbuffered, so transcript lines written by us and the engine's
+                # own stderr share one append position and stay in order.
+                self._stderr_file = open(keep, "wb", buffering=0)
+            except OSError as error:
+                raise MakeMKVError("cannot write %s: %s" % (keep, error))
+            self.stderr_path = keep
+            self._keep_stderr = True
+        else:
+            fd, self.stderr_path = tempfile.mkstemp(prefix="makemkvcon-", suffix=".stderr.log")
+            self._stderr_file = os.fdopen(fd, "wb")
+            self._keep_stderr = False
+        self.log("makemkvcon-guiserver %s: %s guiserver %s+%s"
+                 % (__version__, executable, ABI, self.suffix))
         try:
             self.process = subprocess.Popen(
                 [executable, "guiserver", "%s+%s" % (ABI, self.suffix)], bufsize=0,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr_file,
                 **_console_options())
         except OSError as error:
+            self._drop_stderr()
             raise MakeMKVError("could not start %s: %s" % (executable, error))
         self._incoming = queue.Queue()
         self._buffer = bytearray()
@@ -70,6 +109,58 @@ class _Transport:
         except BaseException:
             self.close()
             raise
+
+    def _drop_stderr(self):
+        try:
+            self._stderr_file.close()
+        except OSError:
+            pass
+        if self._keep_stderr:
+            return
+        try:
+            os.unlink(self.stderr_path)
+        except OSError:
+            pass
+
+    def stderr_tail(self, limit=1500):
+        """The last lines the engine wrote to stderr, flattened onto one line."""
+        try:
+            self._stderr_file.flush()
+            with open(self.stderr_path, "rb") as handle:
+                data = handle.read()[-limit:]
+        except (OSError, ValueError):
+            return ""
+        lines = [" ".join(line.split()) for line in data.decode("utf-8", "replace").splitlines()]
+        return " | ".join(line for line in lines if line)
+
+    def exit_detail(self):
+        """Why the engine is no longer answering: exit code plus anything it said."""
+        detail = describe_exit(self.process.poll())
+        tail = self.stderr_tail()
+        if tail:
+            detail += "; engine stderr: %s" % tail
+        return detail
+
+    def retain_log(self):
+        """Keep the transcript instead of deleting it, and say where it is.
+
+        Only when MAKEMKVCON_LOG was not set, so the failure can be read after
+        the fact without having remembered to ask for a log first.
+        """
+        if self._keep_stderr:
+            return self.stderr_path
+        self._keep_stderr = True
+        return self.stderr_path
+
+    def log(self, line):
+        """Append a transcript line when MAKEMKVCON_LOG is set. Cheap no-op
+        otherwise: this is what shows the exact string the engine was given."""
+        if not self._keep_stderr:
+            return
+        try:
+            self._stderr_file.write(("%s\n" % line).encode("utf-8", "replace"))
+        except OSError:
+            pass
 
     def _pump(self):
         while True:
@@ -86,9 +177,9 @@ class _Transport:
             try:
                 chunk = self._incoming.get(timeout=timeout)
             except queue.Empty:
-                raise MakeMKVError("timed out waiting for the engine")
+                raise MakeMKVError("timed out waiting for the engine%s" % self.exit_detail())
             if not chunk:
-                raise MakeMKVError("the engine closed the connection")
+                raise MakeMKVError("the engine closed the connection%s" % self.exit_detail())
             self._buffer.extend(chunk)
         out = bytes(self._buffer[:count])
         del self._buffer[:count]
@@ -115,6 +206,7 @@ class _Transport:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self._drop_stderr()
 
 
 class PipeTransport(_Transport):
@@ -218,9 +310,9 @@ class SharedMemoryTransport(_Transport):
             if result != 0x102:  # 0x102: still waiting
                 raise MakeMKVError("waiting for the engine failed")
             if self.process.poll() is not None:
-                raise MakeMKVError("the engine exited")
+                raise MakeMKVError("the engine exited%s" % self.exit_detail())
             if time.monotonic() > deadline:
-                raise MakeMKVError("timed out waiting for the engine")
+                raise MakeMKVError("timed out waiting for the engine%s" % self.exit_detail())
         header, flags = struct.unpack("<2I", self._peek(0, 8))
         if flags & self.NOMEM:
             raise MakeMKVError("the engine is out of memory")

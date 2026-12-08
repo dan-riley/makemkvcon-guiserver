@@ -17,10 +17,24 @@ CLIENT_DONE, SIGNAL_EXIT, ON_IDLE, CANCEL = 2, 3, 4, 5
 SET_OUTPUT_FOLDER, UPDATE_DRIVES, OPEN_FILE, OPEN_CD_DISK, OPEN_COLLECTION = 16, 17, 18, 19, 20
 SAVE_SELECTED, GET_STATE, SET_STATE, GET_INFO = 23, 24, 25, 26
 SET_SETTING_INT, APP_GET_STRING, SET_INFO = 29, 32, 35
+# apdefs.h: a full drive scan, what the stock GUI runs at startup before it will open anything.
+UPDATE_DRIVES_SCAN = 0
+DRIVE_SCAN_TIMEOUT = 30
+# OpenFile flags follow the GUI's two Open File filters (mainwnd.cpp SlotOpenFiles): 0 for plain media files, 1 for DVD/ISO images.
+OPEN_FILE_MEDIA, OPEN_FILE_IMAGE = 0, 1
 RETURN = 1
 ENTER_JOB, LEAVE_JOB, DRIVE, CURRENT_BAR, TOTAL_BAR, LAYOUT, TOTAL_NAME = 192, 193, 194, 195, 196, 197, 198
 MESSAGE, EXIT, COLLECTION_INFO, TITLE_INFO, TRACK_INFO, DIALOG = 200, 201, 202, 203, 204, 206
 FATAL = (EXIT, 224, 225)
+
+CALL_NAMES = {
+    SIGNAL_EXIT: "SignalExit", ON_IDLE: "OnIdle", CANCEL: "CancelAllJobs",
+    SET_OUTPUT_FOLDER: "SetOutputFolder", UPDATE_DRIVES: "UpdateAvailableDrives",
+    OPEN_FILE: "OpenFile", OPEN_CD_DISK: "OpenCdDisk", OPEN_COLLECTION: "OpenTitleCollection",
+    SAVE_SELECTED: "SaveAllSelectedTitlesToMkv", GET_STATE: "GetUiItemState",
+    SET_STATE: "SetUiItemState", GET_INFO: "GetUiItemInfo",
+    SET_SETTING_INT: "SetSettingInt", APP_GET_STRING: "AppGetString", SET_INFO: "SetUiItemInfo",
+}
 
 ATTR_TYPE, ATTR_NAME, ATTR_CHAPTERS, ATTR_DURATION, ATTR_SIZE, ATTR_SOURCE, ATTR_OUTPUT = 1, 2, 8, 9, 10, 16, 27
 ATTACHMENT_TYPE_CODE = 6214
@@ -140,6 +154,10 @@ class Session:
         self.drives = {}
         self._cancel = False
         self._events = []
+        self._diag = []
+        self._message_log = []
+        self._last_call = None
+        self._job_call = None
         self._progress_changed = False
         self._bars = [0, 0]
         self._codes = [0, 0]
@@ -176,21 +194,34 @@ class Session:
         kind, _, rest = source.partition(":")
         if kind not in ("disc", "iso", "file", "dev") or not rest or (kind == "disc" and not rest.isdigit()):
             raise MakeMKVError("unsupported source %r" % source)
+        if kind == "iso" and not os.path.isfile(rest):
+            raise MakeMKVError("no such file: %s" % os.path.abspath(rest))
+        if kind == "file" and not os.path.exists(rest):
+            # file: means a folder of disc files on a hard drive, not one file,
+            # so a directory here is normal and must not be rejected.
+            raise MakeMKVError("no such file or folder: %s" % os.path.abspath(rest))
         if min_length is not None:
             self._call(SET_SETTING_INT, [SETTING_MIN_LENGTH, min_length])
         self._cancel = False
         self.titles = {}
+        self._events = []
+        self._diag = []
+        self._message_log = []
         if kind == "disc":
             self._wait_for_drive(int(rest))
             result = self._job(OPEN_CD_DISK, [int(rest), 0])
         elif kind == "dev":
             result = self._job(OPEN_COLLECTION, [0], source)
         else:
-            result = self._job(OPEN_FILE, [0], os.path.abspath(rest))
+            flags = OPEN_FILE_MEDIA if kind == "file" else OPEN_FILE_IMAGE
+            result = self._open_file(flags, os.path.abspath(rest))
         if self._cancel:
             raise MakeMKVError("cancelled")
         if not result or not result[0] or not self.titles:
-            raise MakeMKVError("could not open %s" % source)
+            self._diag.append("%s answered %r and the engine reported %d title(s); drives seen: %s"
+                              % (self._job_call, result[0] if result else None,
+                                 len(self.titles), self.drives))
+            raise MakeMKVError("could not open %s%s" % (source, self._why()))
         # The command line tool never saves cover art as a track, so neither do we.
         for title in self.titles.values():
             for number, track in list(title.tracks.items()):
@@ -198,6 +229,24 @@ class Session:
                     track.selected = False
                     del title.tracks[number]
         return self.titles
+
+    def _open_file(self, flags, path):
+        """Open a file source: an ISO image (flag 1) or a folder of disc files /
+        media file on a hard drive (flag 0), matching the stock GUI's two Open
+        File filters.
+        """
+        self._open_drives()
+        return self._job(OPEN_FILE, [flags], path)
+
+    def _open_drives(self, flags=UPDATE_DRIVES_SCAN):
+        """Refresh the drive list, waiting for the scan to finish."""
+        self._call(UPDATE_DRIVES, [flags])
+        deadline = time.monotonic() + DRIVE_SCAN_TIMEOUT
+        while self._in_job and time.monotonic() < deadline:
+            self._idle()
+            time.sleep(0.025)
+        if self._in_job:
+            self._diag.append("drive scan still running after %ds" % DRIVE_SCAN_TIMEOUT)
 
     def rip(self, numbers, folder, names=None, titles=None, track_selections=None,
             track_names=None):
@@ -253,15 +302,44 @@ class Session:
     # -- protocol -----------------------------------------------------------
 
     def _call(self, cmd, args=(), text=None):
+        self._last_call = (CALL_NAMES.get(cmd, cmd), list(args), text)
         data = b"" if text is None else text.encode("utf-8") + b"\0"
+        # MAKEMKVCON_LOG records every call, which is how a source string that
+        # survives the GUI but not the library gets caught.
+        self._link.log("call %s args=%s text=%r" % (CALL_NAMES.get(cmd, cmd), list(args), text))
         self._link.send(cmd, args, data)
         while True:
-            reply, rargs, rdata = self._link.receive()
+            try:
+                reply, rargs, rdata = self._link.receive()
+            except MakeMKVError as error:
+                raise MakeMKVError("%s: %s%s" % (self._last_call[0], error, self._why()))
             if reply == RETURN:
+                self._link.log("return %s args=%s" % (CALL_NAMES.get(cmd, cmd), rargs))
                 return rargs, rdata
             if reply in FATAL:
-                raise MakeMKVError("the engine exited or reported a fatal error")
+                raise MakeMKVError("the engine exited or reported a fatal error during "
+                                   "%s%s" % (self._last_call[0], self._why()))
             self._callback(reply, rargs, rdata)
+
+    def _why(self):
+        """Everything the engine volunteered about the command that just failed."""
+        details = []
+        if self._job_call:
+            details.append("failed command %s" % self._job_call)
+        elif self._last_call:
+            details.append("last command %s" % self._last_call[0])
+        details.extend("engine said: %s" % text for text in self._message_log)
+        details.extend(self._diag)
+        if self._link is not None:
+            tail = getattr(self._link, "stderr_tail", lambda: "")()
+            if tail:
+                details.append("engine stderr: %s" % tail)
+            # Point at the transcript instead of deleting it, so a failure is
+            # explainable without having remembered to set MAKEMKVCON_LOG first.
+            kept = getattr(self._link, "retain_log", lambda: None)()
+            if kept:
+                details.append("full transcript: %s" % kept)
+        return " (" + "; ".join(details) + ")" if details else ""
 
     def _callback(self, cmd, args, data):
         # No calls to the engine from here: events are delivered later by _flush.
@@ -280,10 +358,19 @@ class Session:
             self._codes[cmd - LAYOUT] = args[0]
         elif cmd == MESSAGE:
             self._events.append(Message(args[0], args[1], _text(data)))
+            if _text(data).strip():
+                # Keep a short history: _flush hands events to the callbacks and
+                # drops them, but they are the engine's explanation of a failure.
+                self._message_log.append(_text(data))
+                del self._message_log[:-8]
             answer = [0]
         elif cmd == DIALOG:
-            self._events.append(Message(args[0], args[1],
-                                        data.replace(b"\0", b" ").decode("utf-8", "replace")))
+            question = data.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            # The engine is asking the user something; answering "no answer" makes
+            # it take its own default, so record that it happened.
+            self._diag.append("engine asked (code %d flags %d count %d): %s"
+                              % (args[0], args[1], args[2] if len(args) > 2 else 0, question))
+            self._events.append(Message(args[0], args[1], question))
             answer, extra = [0xFFFFFFFF], b"\0"  # no answer: engine takes its default
         elif cmd == COLLECTION_INFO:
             self.titles = {}
@@ -316,6 +403,9 @@ class Session:
         self._flush()
 
     def _job(self, cmd, args=(), text=None):
+        # Polling calls OnIdle, which would otherwise replace the interesting
+        # command at the front of every error message.
+        self._job_call = CALL_NAMES.get(cmd, cmd)
         before = self._jobs_done
         result = self._call(cmd, args, text)[0]
         started, cancel_sent = time.monotonic(), False

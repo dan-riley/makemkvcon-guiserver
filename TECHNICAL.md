@@ -37,7 +37,12 @@ Only against the stand-in engine, or not at all:
 
 - `--name` on its own (setting the output filename) on real MakeMKV.
 - Linux and macOS (stdin/stdout). Not run against a real engine.
-- `iso:`, `file:`, `dev:` sources; only `disc:N` has been used.
+- `dev:` sources, and `file:` (a folder of disc files on a hard drive) through
+  the guiserver, on a real engine. The real makemkvcon handles `file:` fine via
+  pass-through, so use `scan` to exercise our path. A folder is a valid `file:`
+  source; an earlier check wrongly required a single file and rejected it.
+- `iso:` is verified, including on a machine with no optical drive (see "Why file
+  sources need a drive scan").
 - `--minlength`, robot (`-r`) output compared with the real thing, Ctrl+C.
 - Track data and the cover-art unticking.
 
@@ -132,8 +137,13 @@ Found by reading the code; none reproduced on real hardware.
 - **Success check:** a save passes if the engine returns nonzero and each file
   exists and is not empty. A partly written file could pass. Error messages from
   the engine should be examined too.
-- **Job start:** `_job` gives up if no job is entered within 30 s and carries on.
-- **Engine stderr** is discarded, which makes startup failures hard to diagnose.
+- **Job boundaries:** `_job` counts any leave-job callback as its job ending, so
+  it cannot tell two overlapping jobs apart. This caused the `iso:` failure
+  described in "Why file sources need a drive scan"; `_open_drives` avoids the
+  overlap rather than fixing the counting, which would need a job id from the
+  engine. `_job` also gives up if no job is entered within 30 s and carries on.
+- **Engine stderr** now goes to a temporary file and its tail is appended to every
+  transport error. Set `MAKEMKVCON_LOG=path` to keep the whole file for reporting.
 - **Reused sessions:** names set on a title persist until the disc is reopened.
 - **Threads:** `Session` is not thread-safe. Only `cancel()` is meant to be
   called from elsewhere.
@@ -141,6 +151,46 @@ Found by reading the code; none reproduced on real hardware.
   `MAKEMKVCON` so it cannot find and launch itself.
 - **Title-list parity:** only some options are supported; robot output has no
   CINFO/TINFO/SINFO/TCOUNT/DRV lines, and MSG lines have no format parameters.
+
+## Why file sources need a drive scan
+
+`iso:` used to fail in two different ways, and both came from the same thing: the
+engine expects the drive list to be settled before anything is opened, which is
+the ordering the stock GUI has by scanning at startup (`mainwnd.cpp` calls
+`UpdateAvailableDrives(0)` before any file can be opened).
+
+- With no `UpdateAvailableDrives` beforehand the engine took the physical-disc
+  path and **crashed**: exit `3221225477` = `0xC0000005` =
+  `STATUS_ACCESS_VIOLATION`, last message "Using direct disc access mode". A
+  crashed engine cannot explain itself, which is why the old code could only
+  report "the engine exited".
+- With a scan started but **not waited for**, `OpenFile` landed mid-scan, the
+  scan's leave-job was mistaken for the open job finishing (see
+  "Job start" under Known gaps), and the title list was read empty:
+  `could not open iso:...`.
+
+`_open_drives` now runs the scan and waits for it to leave the job before
+`_open_file` sends `OpenFile`, for both `iso:` and `file:`. Verified on Windows
+11 with MakeMKV 1.18.4 on a machine with **no optical drive at all**, scanning a
+BD ISO over a UNC path (`\\HOMER\Media\Rips\...`): the engine still prints "The
+program can't find any usable optical drives." and then lists the titles.
+
+## Reading a failure
+
+- **`makemkvcon-guiserver info ...` is pass-through.** It runs the real
+  makemkvcon and never starts guiserver, so it shows nothing about this library
+  and writes no log. `makemkvcon-guiserver scan SOURCE` is the command that goes
+  through guiserver.
+- **In PowerShell `set` does not set an environment variable** (it is an alias
+  for `Set-Variable`), so `set MAKEMKVCON_LOG=...` never reaches the child
+  process. PowerShell needs `$env:MAKEMKVCON_LOG = "C:\mkv.log"`.
+
+Neither is usually needed: every failure now ends with `full transcript: <path>`,
+naming a log that is kept instead of deleted, containing every call sent to the
+engine, its reply, and the engine's stderr. Errors also name the failed command,
+the engine's recent messages and any prompt it sent, and known Windows abort
+codes by name. `--version` prints the library version and the file it was loaded
+from, which tells the GUI's copy and a packaged `.exe` apart.
 
 ## Next steps, in suggested order
 

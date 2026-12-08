@@ -20,10 +20,15 @@ nm: dict[int, str] = {}
 ti: dict[int, str] = {}
 while True:
     c,a,d=recv(); r=([1],b"")
+    if os.environ.get("SEQUENCE"):
+        with open(os.environ["SEQUENCE"],"a") as log:
+            log.write("%d\t%s\t%s\n"%(c,a,d[:-1].decode() if d else ""))
     if c==32: r=([1],b"fake\0")
     elif c==16: out=d[:-1].decode()
     elif c==17: cb(194,[0,7,2,0],b"D\0X\0E\0")
-    elif c==19:
+    elif c in (18,19,20,37,38):
+        if c==18 and os.environ.get("OPEN_FLAGS"):
+            open(os.environ["OPEN_FLAGS"],"w").write("%d\t%s\n"%(a[0],d[:-1].decode()))
         cb(192);cb(202,[1,0,3])
         for t in range(3): cb(203,[t,10+t,0,1,0,0,0]); cb(204,[t,0,20+t,0]); cb(204,[t,1,30+t,0]); cb(204,[t,2,40+t,0])
         cb(193)
