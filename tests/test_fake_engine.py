@@ -26,6 +26,9 @@ def fake_engine_env(extra=None, engine=None):
     engine = engine or os.path.join(HERE, "fake_engine.py")
     os.chmod(engine, 0o755)
     env = dict(os.environ, MAKEMKVCON=engine, PYTHONPATH=ROOT)
+    # The stand-in engines only speak stdin/stdout; real makemkvcon on Linux
+    # refuses that transport, so force the choice here.
+    env.setdefault("MAKEMKVCON_TRANSPORT", "std")
     env.update(extra or {})
     return env
 

@@ -19,7 +19,7 @@ Agreed direction:
 
 | File | Role |
 |---|---|
-| `makemkvcon_guiserver/transport.py` | Find the engine; shared memory (Windows) and pipe (others) |
+| `makemkvcon_guiserver/transport.py` | Find the engine; shared memory (Windows and Linux) and pipe (macOS) |
 | `makemkvcon_guiserver/session.py` | Protocol commands and callbacks, titles, selection, names, rip |
 | `makemkvcon_guiserver/cli.py` | Pass-through, plus title lists, `--title`, `--name` |
 | `tests/` | Stand-in engine and simulated Windows calls |
@@ -32,22 +32,32 @@ On Windows 11 PC with **MakeMKV 1.18.3**:
   (prototype script).
 - The packaged build ripping title lists.
 - Setting the title Name field (`--title`).
+- Setting the output filename (`--name`), through the DiscPilot GUI, which
+  drives the same `Session` API; the CLI flag itself has not been re-run
+  against a real engine separately.
+- `iso:` scans, on machines with and without an optical drive (see "Why file
+  sources need a drive scan").
+
+On Linux with the **MakeMKV 1.18.3 snap** (Ubuntu):
+
+- The Linux engine refuses the `std` transport (banner answer `-`); it accepts
+  `shm`. The POSIX shared-memory transport connects, completes the drive scan
+  and disc opens (`disc:`, `iso:`, `file:`), and cleans up its `/dev/shm`
+  objects. Note: a snap needs `sudo snap connect makemkv:removable-media` to
+  read media mounts such as `/media/...`; without it the engine cannot see the
+  files and answers "Failed to open disc" regardless of transport.
 
 Only against the stand-in engine, or not at all:
 
-- `--name` on its own (setting the output filename) on real MakeMKV.
-- Linux and macOS (stdin/stdout). Not run against a real engine.
-- `dev:` sources, and `file:` (a folder of disc files on a hard drive) through
-  the guiserver, on a real engine. The real makemkvcon handles `file:` fine via
-  pass-through, so use `scan` to exercise our path. A folder is a valid `file:`
-  source; an earlier check wrongly required a single file and rejected it.
-- `iso:` is verified, including on a machine with no optical drive (see "Why file
-  sources need a drive scan").
+- macOS (stdin/stdout). Not run against a real engine.
+- `dev:` sources through the guiserver, on a real engine. (`file:` folders of
+  disc files are now verified on Linux; see above. The real makemkvcon handles
+  `file:` fine via pass-through, so use `scan` to exercise our path.)
 - `--minlength`, robot (`-r`) output compared with the real thing, Ctrl+C.
 - Track data and the cover-art unticking.
 
-The shared memory test is simulated, and the stand-in engine accepts what we
-believe the protocol is. Passing tests do not confirm the protocol.
+The Windows shared memory test is simulated, and the stand-in engine accepts
+what we believe the protocol is. Passing tests do not confirm the protocol.
 
 ## Protocol
 
@@ -57,7 +67,7 @@ built from 2.0.0 and 1.18.4 references and works with 1.18.3. A matching tag doe
 not guarantee that nothing else changed.
 
 The engine replies on stdout `A0001:<answer>$`. `-` means the transport was
-refused (Windows does this for `std`).
+refused (the Linux snap build does this for `std`; it accepts `shm`).
 
 ### Windows shared memory (worked out by experiment)
 
@@ -74,11 +84,26 @@ refused (Windows does this for `std`).
 - Because the handles go to the parent, the process that launches the engine must
   be the one that uses them. Beware launcher shims between the two.
 
-### stdin/stdout (from source, untested here on a real engine)
+### Linux shared memory (verified against the 1.18.3 snap)
+
+Same `AP_SHMEM` layout as Windows, over POSIX primitives (from makemkv-oss
+`makemkvgui/src/clt_shm.cpp`, `api_posix_shm.cpp`, `sem_posix.cpp`):
+
+- `<answer>` is the name of a shared memory object the engine created; the
+  snap build puts it in its private `/dev/shm/snap.makemkv` instead of
+  `/dev/shm`, so both locations are checked.
+- The two u64 values at offset 16 are byte offsets into the args area where
+  the semaphore **names** live, as NUL-terminated strings. `sem_open` cannot
+  see the snap's namespace, so the backing files (`sem.<name>`) are opened
+  and `mmap`ed directly; the files are unlinked after mapping.
+- Signalling is `sem_post` (to the engine) and `sem_timedwait` (from it).
+- The same start/exit/NOMEM flags apply.
+
+### stdin/stdout (from source; the Linux engine refuses it)
 
 Engine sends `0xAA`, client answers `0xBB`. Frames are little-endian:
 `u32 header`, then the u32 args, then data. A command below 16 with no args or
-data is the single byte `0xF0 | cmd`.
+data is the single byte `0xF0 | cmd`. macOS uses this transport.
 
 ### Commands
 
@@ -194,8 +219,9 @@ from, which tells the GUI's copy and a packaged `.exe` apart.
 
 ## Next steps, in suggested order
 
-1. Verify on real MakeMKV: `--name`, filenames containing `:` through `--title`,
-   Ctrl+C, a failed or cancelled save.
+1. Verify on real MakeMKV: a `--name` run straight from the CLI (the GUI path
+   is verified), filenames containing `:` through `--title`, Ctrl+C, a failed
+   or cancelled save.
 2. Keep the GUI's analysis and naming logic in DiscPilot. Add reusable
    name/selection helpers here only if a concrete non-GUI consumer needs them.
 3. Public API: expose disc info, track selection, drive list, close and eject.
@@ -205,7 +231,7 @@ from, which tells the GUI's copy and a packaged `.exe` apart.
    a single engine worker and provide the interactive review workflow.
 6. Command line parity, only if needed: compare with a real
    `makemkvcon -r --progress=-same mkv ...` log.
-7. Test Linux; macOS if anyone can.
+7. Test macOS, if anyone can.
 
 ## Before publishing
 
@@ -220,6 +246,8 @@ from, which tells the GUI's copy and a packaged `.exe` apart.
 
 - MakeMKVKit: https://github.com/project-smd/MakeMKVKit (`Sources/MakeMKV/Engine`)
 - makemkv-oss `makemkvgui`: `inc/lgpl/aproxy.h`, `inc/lgpl/apdefs.h`,
-  `src/client.cpp`, `src/clt_shm.cpp`, `src/clt_pipe.cpp`, `src/margui.cpp`
+  `src/client.cpp`, `src/clt_shm.cpp`, `src/clt_pipe.cpp`, `src/clt_std.cpp`,
+  `src/api_posix.cpp`, `src/api_posix_shm.cpp`, `src/sem_posix.cpp`,
+  `src/margui.cpp`
 - The 2.0.0 copy consulted: https://github.com/abanta1/makemkv-gui (third-party
   mirror; prefer the official download)

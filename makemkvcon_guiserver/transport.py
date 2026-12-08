@@ -1,9 +1,10 @@
 """The two ways of talking to `makemkvcon guiserver`.
 
 Both offer send(cmd, args, data), receive() -> (cmd, args, data) and close().
-Windows uses shared memory; Linux and macOS use stdin/stdout.
+Windows and Linux use shared memory; macOS uses stdin/stdout.
 """
 import ctypes
+import mmap
 import os
 import queue
 import shutil
@@ -331,5 +332,175 @@ class SharedMemoryTransport(_Transport):
                 self._api.CloseHandle(handle)
 
 
+def _posix_api():
+    """librt semaphores and libc mmap, for mapping semaphores by file."""
+    import ctypes.util
+    lib = ctypes.CDLL("librt.so.1" if os.path.exists("/lib/x86_64-linux-gnu/librt.so.1")
+                      else (ctypes.util.find_library("rt") or "librt.so.1"))
+    lib.sem_post.argtypes = [ctypes.c_void_p]
+    lib.sem_timedwait.restype = ctypes.c_int
+    lib.sem_timedwait.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    libc = ctypes.CDLL("libc.so.6")
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    libc.close.argtypes = [ctypes.c_int]
+    return lib, libc
+
+
+def _sem_file(directory, name):
+    """The /dev/shm file backing a named semaphore the engine created."""
+    return os.path.join(directory, "sem." + name.lstrip("/"))
+
+
+def _open_semaphore(libc, path):
+    """Map a semaphore file and return its address; the file stays open."""
+    handle = os.open(path, os.O_RDWR)
+    # PROT_READ|PROT_WRITE, MAP_SHARED
+    address = libc.mmap(None, 32, 3, 1, handle, 0)
+    if address in (None, ctypes.c_void_p(-1).value):
+        os.close(handle)
+        return None
+    return address, handle
+
+
+class PosixSharedMemoryTransport(_Transport):
+    """Same AP_SHMEM layout as the Windows transport, over POSIX primitives.
+
+    The engine creates a shared memory object and two named semaphores, and
+    answers the banner with the object's name. The semaphore names are stored
+    as offsets into the args area, as strings. The snap's private /dev/shm
+    shows up under /dev/shm/snap.makemkv, where the semaphore files are
+    sem.<name>; they are mapped directly instead of via sem_open, which would
+    look in the host's own namespace and find nothing.
+    """
+    suffix = "shm"
+    FLAGS, ARGS, TEXT = 4, 16, 144
+    START, EXIT, NOMEM = 0x01000000, 0x02000000, 0x04000000
+    SIZE = 65536
+
+    def __init__(self, executable):
+        self._lib = None
+        self._libc = None
+        self._mapping = None
+        self._semaphores = []
+        super().__init__(executable)
+
+    def _connect(self, answer):
+        name = answer.strip("/")
+        if not name or "/" in name:
+            raise MakeMKVError("unexpected engine reply %r" % answer)
+        directory = None
+        for candidate in ("/dev/shm", "/dev/shm/snap.makemkv"):
+            if os.path.exists(os.path.join(candidate, name)):
+                directory = candidate
+                break
+        if directory is None:
+            raise MakeMKVError("cannot find shared memory %r in /dev/shm" % name)
+        path = os.path.join(directory, name)
+        handle = os.open(path, os.O_RDWR)
+        try:
+            size = os.fstat(handle).st_size
+            self._mapping = mmap.mmap(handle, size)
+        finally:
+            os.close(handle)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        self._lib, self._libc = _posix_api()
+        offsets = struct.unpack("<2Q", self._peek(self.ARGS, 16))
+        blob = self._peek(self.ARGS, 256)
+        self._semaphores = []
+        for offset in offsets:
+            end = blob.index(b"\x00", offset)
+            sem_name = blob[offset:end].decode("ascii", "replace")
+            sem_path = _sem_file(directory, sem_name)
+            mapped = _open_semaphore(self._libc, sem_path)
+            if mapped is None:
+                raise MakeMKVError("cannot open semaphore %r" % sem_name)
+            address, fd = mapped
+            self._semaphores.append((address, fd))
+            try:
+                os.unlink(sem_path)
+            except OSError:
+                pass
+        self._to_engine, self._from_engine = (entry[0] for entry in self._semaphores)
+        self._set_flags(self.START)
+
+    def _peek(self, offset, size):
+        self._mapping.seek(offset)
+        return self._mapping.read(size)
+
+    def _poke(self, offset, data):
+        self._mapping.seek(offset)
+        self._mapping.write(data)
+
+    def _set_flags(self, bits):
+        flags = struct.unpack("<I", self._peek(self.FLAGS, 4))[0]
+        self._poke(self.FLAGS, struct.pack("<I", flags | bits))
+
+    def _wait(self, sem):
+        """Block on a semaphore with a deadline; True if signalled."""
+        deadline = time.monotonic() + READ_TIMEOUT
+        while True:
+            now = time.time()
+            expiry = ctypes.create_string_buffer(struct.pack(
+                "=ll", int(now + 0.1) if now + 0.1 > deadline else deadline, 0))
+            result = self._lib.sem_timedwait(sem, expiry)
+            if result == 0:
+                return True
+            if time.monotonic() > deadline:
+                return False
+            if self.process.poll() is not None:
+                raise MakeMKVError("the engine exited%s" % self.exit_detail())
+
+    def send(self, cmd, args=(), data=b""):
+        if args:
+            self._poke(self.ARGS, struct.pack("<%dI" % len(args), *args))
+        if data:
+            self._poke(self.TEXT, data)
+        self._poke(0, struct.pack("<I", _header(cmd, args, data)))
+        if self._lib.sem_post(self._to_engine) != 0:
+            raise MakeMKVError("cannot signal the engine")
+
+    def receive(self):
+        if not self._wait(self._from_engine):
+            raise MakeMKVError("timed out waiting for the engine%s" % self.exit_detail())
+        header, flags = struct.unpack("<2I", self._peek(0, 8))
+        if flags & self.NOMEM:
+            raise MakeMKVError("the engine is out of memory")
+        count, size = (header >> 16) & 0xFF, header & 0xFFFF
+        args = list(struct.unpack("<%dI" % count, self._peek(self.ARGS, 4 * count)))
+        return header >> 24, args, self._peek(self.TEXT, size)
+
+    def close(self):
+        if self._mapping:
+            self._set_flags(self.EXIT | 1)
+        super().close()
+        if self._mapping:
+            self._mapping.close()
+            self._mapping = None
+            for address, handle in self._semaphores:
+                try:
+                    self._libc.close(handle)
+                except OSError:
+                    pass
+            self._semaphores = []
+
+
 def connect(executable):
-    return (SharedMemoryTransport if os.name == "nt" else PipeTransport)(executable)
+    """Pick the transport the engine can speak.
+
+    Windows and Linux use shared memory; macOS only offers stdin/stdout.
+    MAKEMKVCON_TRANSPORT overrides the choice (used by the stand-in engine).
+    """
+    forced = os.environ.get("MAKEMKVCON_TRANSPORT", "")
+    if forced in ("std", "shm"):
+        return {"std": PipeTransport, "shm": (SharedMemoryTransport if os.name == "nt"
+                                              else PosixSharedMemoryTransport)}[forced](executable)
+    if os.name == "nt":
+        return SharedMemoryTransport(executable)
+    if sys.platform == "darwin":
+        return PipeTransport(executable)
+    return PosixSharedMemoryTransport(executable)
