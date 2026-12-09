@@ -12,6 +12,7 @@ from .errors import MakeMKVError
 
 Message = namedtuple("Message", "code flags text")
 Progress = namedtuple("Progress", "current total maximum current_code current_name total_code total_name")
+DriveInfo = namedtuple("DriveInfo", "number description state has_disc disk_type")
 
 CLIENT_DONE, SIGNAL_EXIT, ON_IDLE, CANCEL = 2, 3, 4, 5
 SET_OUTPUT_FOLDER, UPDATE_DRIVES, OPEN_FILE, OPEN_CD_DISK, OPEN_COLLECTION = 16, 17, 18, 19, 20
@@ -39,7 +40,11 @@ CALL_NAMES = {
 ATTR_TYPE, ATTR_NAME, ATTR_CHAPTERS, ATTR_DURATION, ATTR_SIZE, ATTR_SOURCE, ATTR_OUTPUT = 1, 2, 8, 9, 10, 16, 27
 ATTACHMENT_TYPE_CODE = 6214
 SETTING_MIN_LENGTH = 1
+# apdefs.h drive states: EmptyClosed=0, EmptyOpen=1, Inserted=2, Loading=3, Unmounting=257, NoDrive=256
 DRIVE_INSERTED = 2
+DRIVE_HAS_DISC_STATES = (2, 3)
+DRIVE_NO_DRIVE = 256
+DISK_TYPE_NAMES = {1: "Blu-ray", 2: "HD-DVD", 3: "DVD"}
 
 
 def _text(data):
@@ -152,6 +157,7 @@ class Session:
         self.on_message, self.on_progress = on_message, on_progress
         self.titles = {}
         self.drives = {}
+        self.drive_info = {}
         self._cancel = False
         self._events = []
         self._diag = []
@@ -222,6 +228,13 @@ class Session:
                               % (self._job_call, result[0] if result else None,
                                  len(self.titles), self.drives))
             raise MakeMKVError("could not open %s%s" % (source, self._why()))
+        # For some source kinds (e.g. a plain media file) the engine stops reporting at 99% and
+        # never sends the final "done" update. The engine's own bar events are unreliable at the
+        # end of an open, so the completion event is based on the fixed scale: always report 65536/65536.
+        self._bars = [65536, 65536]
+        self._codes = [0, 0]
+        self._progress_changed = True
+        self._flush()
         # The command line tool never saves cover art as a track, so neither do we.
         for title in self.titles.values():
             for number, track in list(title.tracks.items()):
@@ -247,6 +260,42 @@ class Session:
             time.sleep(0.025)
         if self._in_job:
             self._diag.append("drive scan still running after %ds" % DRIVE_SCAN_TIMEOUT)
+
+    def list_drives(self):
+        """Return the detected drives sorted by number, as DriveInfo records.
+
+        description combines the drive name with the disc it holds (e.g. "Pioneer BD-R — Blu-ray (MOVIE)");
+        has_disc is True for drives in the Inserted or Loading state,
+        so callers can offer disc sources only where media is actually present.
+        """
+        self._open_drives()
+        drives = []
+        for number in sorted(self.drives):
+            state = self.drives[number]
+            if state == DRIVE_NO_DRIVE:
+                continue
+            info = self.drive_info.get(number) or {}
+            drives.append(
+                DriveInfo(
+                    number=number,
+                    description=self._drive_description(number, state, info),
+                    state=state,
+                    has_disc=state in DRIVE_HAS_DISC_STATES,
+                    disk_type=info.get("disk_type"),
+                )
+            )
+        return drives
+
+    def _drive_description(self, number, state, info):
+        name = info.get("name") or "Drive %d" % number
+        if state in DRIVE_HAS_DISC_STATES:
+            disk = DISK_TYPE_NAMES.get(info.get("disk_type"))
+            label = info.get("label")
+            if disk and label:
+                return "%s — %s (%s)" % (name, disk, label)
+            if disk:
+                return "%s — %s" % (name, disk)
+        return name
 
     def rip(self, numbers, folder, names=None, titles=None, track_selections=None,
             track_names=None):
@@ -350,7 +399,27 @@ class Session:
             self._in_job = False
             self._jobs_done += 1
         elif cmd == DRIVE:
-            self.drives[args[0]] = args[2]
+            index, flags, state, disk_flags = args[0], args[1], args[2], args[3]
+            self.drives[index] = state
+            # apBackUpdateDrive packs NUL-terminated drive/disk/device names into
+            # the data block, each present only when its flag bit is set
+            names = data.split(b"\0") if isinstance(data, bytes) else (data.split("\0") if data else [])
+            position = 0
+
+            def take():
+                nonlocal position
+                value = "" if position >= len(names) else names[position]
+                position += 1
+                if isinstance(value, bytes):
+                    value = value.decode("utf-8", "replace")
+                return value
+
+            self.drive_info[index] = {
+                "name": take() if flags & 1 else "",
+                "label": take() if flags & 2 else "",
+                "device": take() if flags & 4 else "",
+                "disk_type": (disk_flags & 0xFF) or None,
+            }
         elif cmd in (CURRENT_BAR, TOTAL_BAR):
             self._bars[cmd - CURRENT_BAR] = args[0]
             self._progress_changed = True

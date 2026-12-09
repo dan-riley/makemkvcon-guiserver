@@ -25,7 +25,11 @@ while True:
             log.write("%d\t%s\t%s\n"%(c,a,d[:-1].decode() if d else ""))
     if c==32: r=([1],b"fake\0")
     elif c==16: out=d[:-1].decode()
-    elif c==17: cb(194,[0,7,2,0],b"D\0X\0E\0")
+    elif c==17:
+        # apBackUpdateDrive: args are (index, name-flags, state, fs-flags, data-size);
+        # flags bit 1=drive name, bit 2=disk name, bit 4=device name (client.cpp).
+        cb(194,[0,7,2,1,0],b"FAKE DRIVE\0MOVIE\0/dev/sr0\0")
+        cb(194,[1,1,256,0,0],b"")
     elif c in (18,19,20,37,38):
         if c==18 and os.environ.get("OPEN_FLAGS"):
             open(os.environ["OPEN_FLAGS"],"w").write("%d\t%s\n"%(a[0],d[:-1].decode()))
