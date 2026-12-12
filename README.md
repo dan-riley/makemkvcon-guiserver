@@ -63,10 +63,37 @@ selection.
 
 ## Credits and license
 
-This client builds on protocol research and command definitions from
-[MakeMKVKit](https://github.com/project-smd/MakeMKVKit) (Apache-2.0) and the
-MakeMKV open-source package (`makemkv-oss`); see [TECHNICAL.md](TECHNICAL.md)
-for references.
+### Third-Party Code and Protocols
+
+This client uses protocol details and command numbers from:
+
+- **MakeMKVKit** (https://github.com/project-smd/MakeMKVKit)
+  - Copyright (c) project-smd authors
+  - Licensed under Apache License 2.0
+  - Used for: Protocol command numbers and structure
+  - No code is directly copied; protocol details are implemented independently
+
+- **makemkv-oss** (https://makemkv.com)
+  - Copyright (c) 2007-2025 GuinpinSoft inc
+  - Mixed licensing: distributed binaries are under GuinpinSoft's EULA; some
+    source components are under open-source licenses
+  - Used as: Behavioral reference for command numbers and names (no code copied)
+
+For full license texts and usage notes, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### External Tool Requirement
+
+MakeMKV is a product of GuinpinSoft inc, distributed to end users as binaries
+under its own EULA, and is NOT included in this project. Users must:
+- Install MakeMKV separately from https://makemkv.com
+- Agree to MakeMKV's own EULA when installing
+- Obtain their own MakeMKV license/registration key
+
+This client communicates with MakeMKV via its public command-line interface
+(`makemkvcon`) and the guiserver protocol. No code from makemkv-oss is linked
+or included.
+
+See [TECHNICAL.md](TECHNICAL.md) for protocol details and references.
 
 Developed with the assistance of Claude Sonnet 5.5 and Qwen 3.8/4.0.
 
