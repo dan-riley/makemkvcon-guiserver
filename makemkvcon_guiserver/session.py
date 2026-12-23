@@ -12,7 +12,7 @@ from .errors import MakeMKVError
 
 Message = namedtuple("Message", "code flags text")
 Progress = namedtuple("Progress", "current total maximum current_code current_name total_code total_name")
-DriveInfo = namedtuple("DriveInfo", "number description state has_disc disk_type")
+DriveInfo = namedtuple("DriveInfo", "number description state has_disc disk_type label")
 
 CLIENT_DONE, SIGNAL_EXIT, ON_IDLE, CANCEL = 2, 3, 4, 5
 SET_OUTPUT_FOLDER, UPDATE_DRIVES, OPEN_FILE, OPEN_CD_DISK, OPEN_COLLECTION = 16, 17, 18, 19, 20
@@ -267,6 +267,8 @@ class Session:
         description combines the drive name with the disc it holds (e.g. "Pioneer BD-R — Blu-ray (MOVIE)");
         has_disc is True for drives in the Inserted or Loading state,
         so callers can offer disc sources only where media is actually present.
+        label is the volume label the engine reported for the disc, or "" when it reported none
+        (an empty drive, or a disc without one).
         """
         self._open_drives()
         drives = []
@@ -282,6 +284,7 @@ class Session:
                     state=state,
                     has_disc=state in DRIVE_HAS_DISC_STATES,
                     disk_type=info.get("disk_type"),
+                    label=info.get("label") or "",
                 )
             )
         return drives

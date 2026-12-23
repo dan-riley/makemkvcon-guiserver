@@ -105,13 +105,14 @@ class SourceKinds(unittest.TestCase):
 
     def test_list_drives_reports_names_states_and_skips_empty_slots(self):
         """The fake engine announces drive 0 (inserted, Blu-ray, with disk and
-        device names) and drive 1 as a NoDrive slot, which must be skipped."""
+        device names) and drive 1 as a NoDrive slot, which must be skipped.
+        The label field carries the disc's volume name the engine reported."""
         with mock.patch.dict(os.environ, fake_engine_env()):
             with Session() as session:
                 drives = session.list_drives()
         self.assertEqual(
-            [(d.number, d.description, d.state, d.has_disc, d.disk_type) for d in drives],
-            [(0, "FAKE DRIVE — Blu-ray (MOVIE)", 2, True, 1)],
+            [(d.number, d.description, d.state, d.has_disc, d.disk_type, d.label) for d in drives],
+            [(0, "FAKE DRIVE — Blu-ray (MOVIE)", 2, True, 1, "MOVIE")],
         )
 
     def test_iso_source_uses_the_dvd_image_open_flag(self):
