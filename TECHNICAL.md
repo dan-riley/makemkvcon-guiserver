@@ -20,7 +20,7 @@ Agreed direction:
 | File | Role |
 |---|---|
 | `makemkvcon_guiserver/transport.py` | Find the engine; shared memory (Windows and Linux) and pipe (macOS) |
-| `makemkvcon_guiserver/session.py` | Protocol commands and callbacks, titles, selection, names, rip |
+| `makemkvcon_guiserver/session.py` | Protocol commands and callbacks, titles, selection, names, flags, rip |
 | `makemkvcon_guiserver/cli.py` | Pass-through, plus title lists, `--title`, `--name` |
 | `tests/` | Stand-in engine and simulated Windows calls |
 
@@ -46,6 +46,15 @@ On Linux with the **MakeMKV 1.18.3 snap** (Ubuntu):
   objects. Note: a snap needs `sudo snap connect makemkv:removable-media` to
   read media mounts such as `/media/...`; without it the engine cannot see the
   files and answers "Failed to open disc" regardless of transport.
+
+On Linux with the **native 1.18.4 install**:
+
+- MKV flags (attribute 38): reading the flags a disc carries, writing `d`/`f`
+  letters, unknown letters rejected before the engine is asked, and a rip
+  whose files carry them (mkvinfo shows the Forced and Default track flags).
+  The rip-level `track_flags` map writes the letters before SAVE_SELECTED: a
+  rip carrying `{"forced"}` for one subtitle track landed the Forced display
+  flag on that track's rows in the file, mkvinfo-verified.
 
 Only against the stand-in engine, or not at all:
 
@@ -139,7 +148,7 @@ handle lo, hi, ...), 204 track (title, track, handle lo, hi), 205 chapter, 206
 question (answered "no answer", so the engine takes its default), 224/225 fatal.
 
 Attributes used (`AP_ItemAttributeId` in `apdefs.h`): 1 type, 2 name, 8 chapters,
-9 duration, 10 size, 16 source file, 27 output filename. A reply to
+9 duration, 10 size, 16 source file, 27 output filename, 38 MKV flags. A reply to
 GetUiItemInfo with args[0] nonzero is a message code to look up; otherwise
 args[1] says whether the data holds a string.
 
@@ -150,6 +159,9 @@ Rules that matter:
   between calls (`_flush`).
 - Setting Name (2) makes the engine rebuild the output filename, so set Name
   before any filename override.
+- MKV flags (38), the stock GUI's "MKV Flags" field, take the letters `d` and
+  `f`: each write replaces the whole set, the parser silently drops letters it
+  does not know, and empty text clears.
 - SaveSettings is deliberately never called.
 
 ## Known gaps and risks

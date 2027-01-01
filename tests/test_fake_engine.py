@@ -59,6 +59,7 @@ class CommandLine(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             with Session() as session:
                 session.open("disc:0")
+                session.titles[0].tracks[0].mkv_flags = {"forced"}
                 paths = session.rip(
                     [0],
                     folder,
@@ -72,8 +73,73 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual(session.titles[0].tracks[2].name, "Main audio")
                 self.assertFalse(session.titles[0].tracks[2].selected)
                 self.assertTrue(session.titles[0].tracks[0].selected)
+                self.assertEqual(session.titles[0].tracks[0].mkv_flags, {"forced"})
         self.assertEqual(paths, [os.path.join(folder, "Renamed title.mkv")])
         self.assertEqual(sorted(os.listdir(folder)), ["Renamed title.mkv"])
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
+class MkvFlags(unittest.TestCase):
+    """Track.mkv_flags reads and writes ap_iaMkvFlags (38), the letters field
+    behind the stock GUI's MKV Flags box. The fake disc flags title 0 track 0
+    default, like a real disc flags its default audio."""
+
+    @contextlib.contextmanager
+    def fake_disc(self, extra=None):
+        with mock.patch.dict(os.environ, fake_engine_env(extra)):
+            with Session() as session:
+                session.open("disc:0")
+                yield session
+
+    def test_reads_the_flags_the_disc_set(self):
+        with self.fake_disc() as session:
+            self.assertEqual(session.titles[0].tracks[0].mkv_flags, {"default"})
+            self.assertEqual(session.titles[0].tracks[2].mkv_flags, set())
+
+    def test_assigning_replaces_the_whole_set(self):
+        with self.fake_disc() as session:
+            track = session.titles[0].tracks[2]
+            track.mkv_flags = {"forced"}
+            self.assertEqual(track.mkv_flags, {"forced"})
+            track.mkv_flags = {"default", "forced"}
+            self.assertEqual(track.mkv_flags, {"default", "forced"})
+            track.mkv_flags = set()
+            self.assertEqual(track.mkv_flags, set())
+
+    def test_unknown_flag_name_is_rejected_and_never_reaches_the_engine(self):
+        sequence = tempfile.mktemp()
+        with self.fake_disc({"SEQUENCE": sequence}) as session:
+            track = session.titles[0].tracks[2]
+            with self.assertRaisesRegex(Exception, "unknown MKV flags"):
+                track.mkv_flags = {"laced"}
+            self.assertEqual(track.mkv_flags, set())
+        with open(sequence) as handle:
+            sets = [line.split("\t") for line in handle if line.startswith("35\t")]
+        self.assertEqual([parts for parts in sets if ", 38, 1]" in parts[1]], [])
+
+    def test_sends_letters_not_names(self):
+        sequence = tempfile.mktemp()
+        with self.fake_disc({"SEQUENCE": sequence}) as session:
+            session.titles[0].tracks[2].mkv_flags = {"default", "forced"}
+        with open(sequence) as handle:
+            sets = [line.rstrip("\n").split("\t") for line in handle if line.startswith("35\t")]
+        self.assertEqual([parts[2] for parts in sets if ", 38, 1]" in parts[1]], ["df"])
+
+    def test_rip_applies_track_flags_before_saving(self):
+        """The rip's track_flags map writes the letters before SAVE_SELECTED, so the
+        saved file carries them; handle 40 is title 0 track 2."""
+        sequence = tempfile.mktemp()
+        folder = tempfile.mkdtemp()
+        with self.fake_disc({"SEQUENCE": sequence}) as session:
+            session.rip([0], folder, track_flags={(0, 2): {"forced"}})
+        with open(sequence) as handle:
+            lines = [line.rstrip("\n").split("\t") for line in handle]
+        flag_writes = [index for index, parts in enumerate(lines)
+                       if parts[0] == "35" and "[40, 0, 38, 1]" in parts[1]]
+        saves = [index for index, parts in enumerate(lines) if parts[0] == "23"]
+        self.assertEqual(len(flag_writes), 1)
+        self.assertEqual(lines[flag_writes[0]][2], "f")
+        self.assertLess(flag_writes[0], saves[0])
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")

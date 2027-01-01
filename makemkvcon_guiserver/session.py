@@ -38,6 +38,10 @@ CALL_NAMES = {
 }
 
 ATTR_TYPE, ATTR_NAME, ATTR_CHAPTERS, ATTR_DURATION, ATTR_SIZE, ATTR_SOURCE, ATTR_OUTPUT = 1, 2, 8, 9, 10, 16, 27
+# apdefs.h ap_iaMkvFlags: a writable field of flag letters; the engine's parser silently
+# drops letters it does not know, so only these two are usable.
+ATTR_MKV_FLAGS = 38
+MKV_FLAG_LETTERS = {"default": "d", "forced": "f"}
 ATTACHMENT_TYPE_CODE = 6214
 SETTING_MIN_LENGTH = 1
 # apdefs.h drive states: EmptyClosed=0, EmptyOpen=1, Inserted=2, Loading=3, Unmounting=257, NoDrive=256
@@ -102,6 +106,29 @@ class Track(_Item):
         if self.name != value:
             raise MakeMKVError("the engine did not accept track name %r (it reports %r)"
                                % (value, self.name))
+
+    @property
+    def mkv_flags(self):
+        """The MKV flags written into the file, as names: "default", "forced".
+
+        Assigning replaces the whole set; the empty set clears the flags.
+        """
+        text = self.info(ATTR_MKV_FLAGS)
+        return {name for name, letter in MKV_FLAG_LETTERS.items() if letter in text}
+
+    @mkv_flags.setter
+    def mkv_flags(self, value):
+        names = set(value)
+        unknown = names - set(MKV_FLAG_LETTERS)
+        if unknown:
+            raise MakeMKVError("unknown MKV flags %s (the engine knows %s)"
+                               % (sorted(unknown), ", ".join(sorted(MKV_FLAG_LETTERS))))
+        letters = "".join(MKV_FLAG_LETTERS[name] for name in sorted(names))
+        self._session._set_info(self._handle, ATTR_MKV_FLAGS, letters)
+        self._cache.pop(ATTR_MKV_FLAGS, None)
+        if self.mkv_flags != names:
+            raise MakeMKVError("the engine did not accept the MKV flags %s (it reports %s)"
+                               % (sorted(names), sorted(self.mkv_flags)))
 
 
 class Title(_Item):
@@ -301,14 +328,15 @@ class Session:
         return name
 
     def rip(self, numbers, folder, names=None, titles=None, track_selections=None,
-            track_names=None):
+            track_names=None, track_flags=None):
         """Save the given titles in one job. Returns the paths of the files written.
 
         titles optionally maps title numbers to Name fields, from which MakeMKV
         also derives the filename. names maps title numbers to filenames and
-        takes priority, e.g. titles={2: "Alien: Origins"}. track_selections and
-        track_names map (title number, track number) pairs to their reviewed
-        values; tracks not specified retain the engine's current state.
+        takes priority, e.g. titles={2: "Alien: Origins"}. track_selections,
+        track_names and track_flags map (title number, track number) pairs to
+        their reviewed values — track_flags to the MKV flag names to write, e.g.
+        {(0, 2): {"forced"}}; tracks not specified retain the engine's current state.
         """
         numbers = sorted(set(numbers))
         missing = [n for n in numbers if n not in self.titles]
@@ -316,10 +344,11 @@ class Session:
             raise MakeMKVError("no such title(s): %s (disc has %s)" % (missing, sorted(self.titles)))
         names, titles = names or {}, titles or {}
         track_selections, track_names = track_selections or {}, track_names or {}
+        track_flags = track_flags or {}
         unused = sorted((set(names) | set(titles)) - set(numbers))
         if unused:
             raise MakeMKVError("names given for titles that are not being saved: %s" % unused)
-        for title_number, track_number in set(track_selections) | set(track_names):
+        for title_number, track_number in set(track_selections) | set(track_names) | set(track_flags):
             if title_number not in numbers or track_number not in self.titles[title_number].tracks:
                 raise MakeMKVError("no such selected track: %s:%s" % (title_number, track_number))
         for number, title in self.titles.items():
@@ -330,6 +359,8 @@ class Session:
             self.titles[number].output_name = name
         for (title_number, track_number), name in track_names.items():
             self.titles[title_number].tracks[track_number].name = name
+        for (title_number, track_number), flags in track_flags.items():
+            self.titles[title_number].tracks[track_number].mkv_flags = flags
         for (title_number, track_number), selected in track_selections.items():
             self.titles[title_number].tracks[track_number].selected = selected
         lowered = [self.titles[n].output_name.lower() for n in numbers]

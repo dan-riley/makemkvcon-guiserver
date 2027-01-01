@@ -18,6 +18,8 @@ out=""
 sel: dict[int, int] = {}
 nm: dict[int, str] = {}
 ti: dict[int, str] = {}
+# ap_iaMkvFlags (38) per handle; handle 20 is title 0 track 0, flagged default by the disc.
+fl: dict[int, str] = {20: "d"}
 while True:
     c,a,d=recv(); r=([1],b"")
     if os.environ.get("SEQUENCE"):
@@ -39,10 +41,12 @@ while True:
     elif c==26:
         h,k=a[0],a[2]
         if k==1 and 30<=h<40: r=([6214,0],b"")
+        elif k==38: r=([0,1],(fl.get(h,"")+"\0").encode())
         else: r=([0,1],(ti.get(h,"orig")+"\0").encode()) if k==2 else ([0,1],(nm.get(h,"t%d.mkv"%h)+"\0").encode() if k==27 else b"v\0")
     elif c==35:
-        assert a[3]==1 and a[2] in (2,27); v=d[:-1].decode()
+        assert a[3]==1 and a[2] in (2,27,38); v=d[:-1].decode()
         if a[2]==27: nm[a[0]]=v
+        elif a[2]==38: fl[a[0]]="".join(sorted(set(v)&set("df")))  # the real parser drops unknown letters
         else: ti[a[0]]=v; nm[a[0]]=v.replace(":","-")+".mkv"
     elif c==24: r=([sel.get(a[0],0 if 10<=a[0]<13 else 1)],b"")
     elif c==25:
@@ -56,7 +60,7 @@ while True:
             if sel.get(10+t,0): open(os.path.join(out,nm.get(10+t,"t%d.mkv"%(10+t))),"w").write("x")
         assert all(sel[30+t]==0 for t in range(3))
         if os.environ.get("CHECK_TRACK_EDITS"):
-            assert sel[40]==0 and ti[40]=="Main audio"
+            assert sel[40]==0 and ti[40]=="Main audio" and fl[20]=="f"
         cb(193)
     send(1,*r)
     if c==3: break
