@@ -11,7 +11,8 @@ from . import transport
 from .errors import MakeMKVError
 
 Message = namedtuple("Message", "code flags text")
-Progress = namedtuple("Progress", "current total maximum current_code current_name total_code total_name")
+# info: the layout's rows as (name code, label, value) triples; no_time: the layout's NoTime flag.
+Progress = namedtuple("Progress", "current total maximum current_code current_name total_code total_name info no_time")
 DriveInfo = namedtuple("DriveInfo", "number description state has_disc disk_type label")
 
 CLIENT_DONE, SIGNAL_EXIT, ON_IDLE, CANCEL = 2, 3, 4, 5
@@ -25,8 +26,11 @@ DRIVE_SCAN_TIMEOUT = 30
 OPEN_FILE_MEDIA, OPEN_FILE_IMAGE = 0, 1
 RETURN = 1
 ENTER_JOB, LEAVE_JOB, DRIVE, CURRENT_BAR, TOTAL_BAR, LAYOUT, TOTAL_NAME = 192, 193, 194, 195, 196, 197, 198
+CURRENT_INFO = 199
 MESSAGE, EXIT, COLLECTION_INFO, TITLE_INFO, TRACK_INFO, DIALOG = 200, 201, 202, 203, 204, 206
 FATAL = (EXIT, 224, 225)
+# apdefs.h: the layout's row count cap and its flag that tells the GUI time is meaningless here.
+MAX_LAYOUT_ITEMS, LAYOUT_NO_TIME = 10, 1
 
 CALL_NAMES = {
     SIGNAL_EXIT: "SignalExit", ON_IDLE: "OnIdle", CANCEL: "CancelAllJobs",
@@ -195,6 +199,12 @@ class Session:
         self._bars = [0, 0]
         self._codes = [0, 0]
         self._names = {0: ""}
+        # The latest LAYOUT callback: row name codes, the current name's subindex, the flags,
+        # and the row values the engine sent through CURRENT_INFO by row index.
+        self._layout = ()
+        self._layout_subindex = 0
+        self._layout_flags = 0
+        self._info_values = {}
         self._jobs_done = 0
         self._in_job = False
         self._link = transport.connect(executable or transport.find_makemkvcon())
@@ -260,6 +270,10 @@ class Session:
         # end of an open, so the completion event is based on the fixed scale: always report 65536/65536.
         self._bars = [65536, 65536]
         self._codes = [0, 0]
+        self._layout = ()
+        self._layout_subindex = 0
+        self._layout_flags = 0
+        self._info_values = {}
         self._progress_changed = True
         self._flush()
         # The command line tool never saves cover art as a track, so neither do we.
@@ -457,8 +471,29 @@ class Session:
         elif cmd in (CURRENT_BAR, TOTAL_BAR):
             self._bars[cmd - CURRENT_BAR] = args[0]
             self._progress_changed = True
-        elif cmd in (LAYOUT, TOTAL_NAME):
-            self._codes[cmd - LAYOUT] = args[0]
+        elif cmd == LAYOUT:
+            # args: current-name code, name subindex, flags, row count, then the row name codes.
+            self._codes[0] = args[0]
+            self._layout_subindex = args[1]
+            self._layout_flags = args[2]
+            names = tuple(args[4:4 + min(args[3], MAX_LAYOUT_ITEMS)])
+            # A row's value drops when its name code changes or the layout shrinks, the way
+            # the stock GUI rewrites only the rows whose names moved.
+            self._info_values = {
+                i: value for i, value in self._info_values.items()
+                if i < len(names) and (i >= len(self._layout) or self._layout[i] == names[i])
+            }
+            self._layout = names
+            self._progress_changed = True
+        elif cmd == TOTAL_NAME:
+            self._codes[1] = args[0]
+            self._progress_changed = True
+        elif cmd == CURRENT_INFO:
+            # args: the row index, data: the row's utf8 value. Indexes past the row count
+            # carry other meanings (65280 is the OS-notification name) and are not rows.
+            if args[0] < MAX_LAYOUT_ITEMS:
+                self._info_values[args[0]] = _text(data)
+                self._progress_changed = True
         elif cmd == MESSAGE:
             self._events.append(Message(args[0], args[1], _text(data)))
             if _text(data).strip():
@@ -481,7 +516,7 @@ class Session:
             self.titles[args[0]] = Title(self, args[0], args[1] | (args[2] << 32))
         elif cmd == TRACK_INFO:
             self.titles[args[0]].tracks[args[1]] = Track(self, args[2] | (args[3] << 32))
-        elif cmd not in (0, 199, 205):
+        elif cmd not in (0, 205):
             answer = [0]
         self._link.send(CLIENT_DONE, answer, extra)
 
@@ -493,13 +528,23 @@ class Session:
         if self._progress_changed and self.on_progress:
             self._progress_changed = False
             current, total = self._codes
+            info = tuple((code, self._name(code), self._info_values.get(i, ""))
+                         for i, code in enumerate(self._layout))
             self.on_progress(Progress(self._bars[0], self._bars[1], 65536,
-                                      current, self._name(current), total, self._name(total)))
+                                      current, self._layout_name(current), total, self._name(total),
+                                      info, bool(self._layout_flags & LAYOUT_NO_TIME)))
 
     def _name(self, code):
         if code not in self._names:
             self._names[code] = self._app_string(0x10000 + code)
         return self._names[code]
+
+    def _layout_name(self, code):
+        """The current name with its subindex filled in, the way the stock GUI formats it."""
+        name = self._name(code)
+        if "%" in name:
+            name = name.replace("%1", str(self._layout_subindex), 1)
+        return name
 
     def _idle(self):
         self._call(ON_IDLE)

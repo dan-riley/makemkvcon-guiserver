@@ -142,10 +142,15 @@ SetUiItemInfo flag 0 clears the value and 2 reverts it (from source, unused).
 
 Callbacks: 192/193 enter/leave job, 194 drive (args: index, name mask, state,
 disk flags; state 2 = disc inserted), 195/196 current/total progress (of 65536),
-197/198 current/total progress name code, 199 current info text, 200 message
-(answer with one arg, 0), 201 exit, 202 title collection, 203 title (number,
-handle lo, hi, ...), 204 track (title, track, handle lo, hi), 205 chapter, 206
-question (answered "no answer", so the engine takes its default), 224/225 fatal.
+197 the progress layout (args: current-name code, name subindex, flags, row
+count, then the row name codes; flag bit 0 = NoTime, the stage carries no
+meaningful time), 198 the total name code, 199 one layout row's value (args: row
+index, data: utf8 value; an index of 65280 or more is the OS-notification name,
+not a row), 200 message (answer with one arg, 0), 201 exit, 202 title
+collection, 203 title (number, handle lo, hi, ...), 204 track (title, track,
+handle lo, hi), 205 chapter, 206 question (answered "no answer", so the engine
+takes its default), 224/225 fatal. The library folds the layout and its values
+into each progress event as `info` rows plus the `no_time` flag.
 
 Attributes used (`AP_ItemAttributeId` in `apdefs.h`): 1 type, 2 name, 8 chapters,
 9 duration, 10 size, 16 source file, 27 output filename, 38 MKV flags. A reply to
@@ -234,16 +239,12 @@ from, which tells the GUI's copy and a packaged `.exe` apart.
 1. Verify on real MakeMKV: a `--name` run straight from the CLI (the GUI path
    is verified), filenames containing `:` through `--title`, Ctrl+C, a failed
    or cancelled save.
-2. Keep the GUI's analysis and naming logic in DiscPilot. Add reusable
-   name/selection helpers here only if a concrete non-GUI consumer needs them.
-3. Public API: expose disc info, track selection, drive list, close and eject.
-   Add typed values (seconds, bytes) beside the text ones.
-4. Clear per-title progress. Check what callbacks 197-199 carry on real hardware.
-5. Keep GUI concerns out of this project. DiscPilot should use this library from
-   a single engine worker and provide the interactive review workflow.
-6. Command line parity, only if needed: compare with a real
+2. Public API remainder: close and eject (commands 21/22, identified but not
+   implemented), and typed values (seconds, bytes) beside the text ones.
+   Disc info, track selection and the drive list are exposed.
+3. Command line parity, only if needed: compare with a real
    `makemkvcon -r --progress=-same mkv ...` log.
-7. Test macOS, if anyone can.
+4. Test macOS, if anyone can.
 
 ## Before publishing
 

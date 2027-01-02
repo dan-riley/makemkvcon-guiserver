@@ -143,6 +143,38 @@ class MkvFlags(unittest.TestCase):
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
+class ProgressEvents(unittest.TestCase):
+    """The rip's progress stream: the layout's info rows and their values ride
+    along with the bars — that is where the stock GUI's Read rate speed comes
+    from — and the rows survive a re-sent layout whose name codes did not move."""
+
+    def events_for_rip(self):
+        folder = tempfile.mkdtemp()
+        events = []
+        with mock.patch.dict(os.environ, fake_engine_env()):
+            with Session(on_progress=events.append) as session:
+                session.open("disc:0")
+                session.rip([0], folder)
+        return events
+
+    def test_open_ends_with_full_bars_and_no_layout(self):
+        events = self.events_for_rip()
+        opened = events[0]
+        self.assertEqual((opened.current, opened.total), (65536, 65536))
+        self.assertEqual(opened.current_name, "")
+        self.assertEqual(opened.info, ())
+        self.assertFalse(opened.no_time)
+
+    def test_rip_progress_carries_the_layout_rows_and_values(self):
+        rip = self.events_for_rip()[-1]
+        self.assertEqual((rip.current, rip.total), (65536, 65536))
+        self.assertEqual(rip.current_name, "fake")
+        self.assertEqual(rip.total_name, "fake")
+        self.assertEqual(rip.info, ((5026, "fake", "/fake/source"), (5029, "fake", "12.3 M/s [4.2X]")))
+        self.assertFalse(rip.no_time)
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in engine only speaks stdin/stdout")
 class SourceKinds(unittest.TestCase):
     """What each source kind actually sends to the engine, and what a failure says."""
 

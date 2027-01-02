@@ -20,6 +20,14 @@ You can also run the tool directly without installing it:
 After installation, use `makemkvcon-guiserver` in place of `makemkvcon`.
 Set `MAKEMKVCON` if the wrapper cannot find your MakeMKV command.
 
+## Scan a disc
+
+    makemkvcon-guiserver scan disc:0
+
+Lists the disc's titles through guiserver — number, duration, size, source
+file and output name — with live progress. This is how `iso:`, `file:` and
+`dev:` sources can be exercised without the GUI.
+
 ## Rip selected titles
 
 Pass the source, comma-separated title numbers, and output folder:
@@ -54,12 +62,21 @@ see [TECHNICAL.md](TECHNICAL.md).
                 print(number, track.info(1), track.name, track.selected)
         mkv.rip([2, 5, 7], "out", titles={2: "Alien: Origins"},
                 track_selections={(2, 0): True},
-                track_names={(2, 0): "English audio"})
+                track_names={(2, 0): "English audio"},
+                track_flags={(2, 1): {"forced"}})
 
 Track `selected` values returned by `open()` reflect MakeMKV's current
 selection, including its configured defaults. Rip-time track overrides use
 `(title_number, track_number)` keys; unspecified tracks retain their current
-selection.
+selection. `track_flags` takes the same keys, mapping to MKV flag sets
+(`"default"`, `"forced"`); `track.mkv_flags` reads or replaces a track's
+flags outside a rip.
+
+`Session.list_drives()` reports each drive with its state and the disc it
+holds (volume label, disk type). `Session()` also takes `on_message` and
+`on_progress` callbacks — engine messages, and `Progress` records with the
+current and total bars, the stage names and the engine's info rows — the
+hooks a GUI follows a rip with.
 
 ## Credits and license
 

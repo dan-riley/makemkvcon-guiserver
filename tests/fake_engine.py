@@ -55,7 +55,12 @@ while True:
             t=a[0]-10
             sel[20+t],sel[30+t],sel[40+t]=1,0,1
     elif c==23:
-        cb(192);cb(198,[5000]);cb(197,[5001,0,0,0]);cb(200,[3000,0],b'say "hi"\0');cb(196,[65536])
+        # The real engine's rip stream: total name, a layout with info rows, row values,
+        # then the bars. AppGetString answers "fake" for every code, so labels resolve to it.
+        rows=[5026,5029]
+        cb(192);cb(198,[5000]);cb(197,[5001,0,0,2]+rows);cb(199,[0],b"/fake/source\0");cb(199,[1],b"12.3 M/s [4.2X]\0")
+        cb(197,[5002,0,0,2]+rows)  # the engine re-sends the same rows under a new stage name
+        cb(195,[32768]);cb(196,[16384]);cb(200,[3000,0],b'say "hi"\0');cb(195,[65536]);cb(196,[65536])
         for t in range(3):
             if sel.get(10+t,0): open(os.path.join(out,nm.get(10+t,"t%d.mkv"%(10+t))),"w").write("x")
         assert all(sel[30+t]==0 for t in range(3))
